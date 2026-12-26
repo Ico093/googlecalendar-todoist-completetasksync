@@ -1,22 +1,47 @@
 # Google Calendar – Todoist complete task sync
 
-A Google Apps Script that adds a **✅ Complete** link to the events Todoist syncs to Google Calendar, so tasks can be completed from Google Calendar on phone and desktop.
+## What it does
 
-## Setup
+Completes Todoist tasks from Google Calendar. Right-click an event in the calendar that Todoist syncs to, pick the **Graphite** colour, and its task is completed in Todoist. For a recurring event, choose **This event** if asked.
 
-1. Create a project at [script.google.com](https://script.google.com) with the Google account that has the Todoist calendar, and replace its code with [Code.gs](Code.gs).
-2. Next to **Services**, click **+** and add **Google Calendar API**, keeping the name `Calendar`.
-3. Choose **Deploy > New deployment > Web app**, with *Execute as* set to **Me** and *Who has access* set to **Only myself**. Copy the URL ending in `/exec`.
-4. Under **Project Settings > Script Properties**, add:
-   - `WEB_APP_URL`: the copied URL
-   - `TODOIST_TOKEN`: the API token from Todoist's **Settings > Integrations > Developer**. Never put it in the code.
-5. Select `setup` in the editor, click **Run** and approve the permissions.
+It is a Google Apps Script: it runs for free in your own Google account, with nothing to install or host.
 
-After changing the code, use **Deploy > Manage deployments > Edit > New version** so the URL stays the same.
+## How it works
 
-## Behaviour
+1. A change in the Todoist calendar triggers the script, usually within a minute.
+2. The script looks for Graphite events and finds each task through the Todoist link in the event description.
+3. It resets the colour, so that the same request cannot complete a recurring task twice.
+4. It completes the task through the Todoist API.
+5. The event gets a ✔:
 
-- Links are added when the Todoist calendar changes, to upcoming events and those from the last 30 days.
-- Todoist overwrites the description when a task changes; the script then adds the link again.
-- Non-recurring tasks are completed as soon as the link opens.
-- Recurring tasks show a button first, so that a reloaded browser tab cannot complete the next occurrence. The link always completes the current occurrence.
+| Task | ✔ |
+|---|---|
+| Not recurring | Todoist adds it to the event |
+| Recurring, as a series | The script adds it to that occurrence |
+| Recurring, as a single event (`every!`, `every other`) | The script adds a separate ✔ event on that date, because Todoist moves the original to the next one |
+
+Good to know:
+
+- Events from the last 30 days and all upcoming ones are covered.
+- Colouring a later occurrence while an earlier one is still due only resets the colour.
+- Recurring tasks completed in Todoist itself get no ✔ from the script.
+
+## How to set it up
+
+You need Todoist's Google Calendar integration with task sync turned on, which creates a calendar named `Todoist`.
+
+1. **Create the project.** Open [script.google.com](https://script.google.com) with the Google account that has the Todoist calendar, click **New project**, and replace the code with [Code.gs](Code.gs). Save.
+2. **Add the calendar service.** Next to **Services**, click **+**, select **Google Calendar API**, keep the name `Calendar` and click **Add**.
+3. **Add your Todoist token.** Copy the API token from Todoist's **Settings > Integrations > Developer**. In Apps Script, open **Project Settings > Script Properties** and add it as `TODOIST_TOKEN`. Never put it in the code.
+4. **Run `setup`.** Back in the editor, select `setup`, click **Run** and approve the permissions. If Google warns that the app is not verified, continue through **Advanced**.
+5. **Try it.** Create a test task with a time in Todoist, wait for its event to appear, and colour it Graphite.
+
+To use another colour, change `DONE_COLOR` in the code to its Google Calendar colour ID.
+
+### Troubleshooting
+
+| Message | Fix |
+|---|---|
+| `Calendar is not defined` | Repeat step 2 |
+| `Add TODOIST_TOKEN under Project Settings` | Repeat step 3 and check the property name |
+| `No calendar named "Todoist" was found` | Check that you use the right Google account and that task sync is on |

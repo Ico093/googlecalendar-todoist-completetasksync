@@ -1,83 +1,125 @@
 const TODOIST_API = 'https://api.todoist.com/api/v1/tasks/';
 const TASK_LINK = /todoist\.com\/(?:[\w-]+\/)*task\/(?:[^\s"'<>?#\/]*-)?([A-Za-z0-9]+)|todoist\.com\/showTask\?id=([A-Za-z0-9]+)|todoist:\/\/task\?id=([A-Za-z0-9]+)/;
+const OLD_COMPLETE_LINK = /<a [^>]*script\.google\.com\/[^>]*>[^<]*<\/a>(?:\s|<br\s*\/?>)*/g;
 const DAYS_BACK = 30;
+const DONE_PREFIX = '✔ ';
+const DONE_COLOR = '8'; // Graphite
 
 function setup() {
   getSetting('TODOIST_TOKEN');
-  getSetting('WEB_APP_URL');
   const calendarId = findTodoistCalendarId();
 
   ScriptApp.getProjectTriggers().forEach(trigger => ScriptApp.deleteTrigger(trigger));
-  ScriptApp.newTrigger('addCompleteLinks').forUserCalendar(calendarId).onEventUpdated().create();
-  addCompleteLinks();
+  removeOldCompleteLinks(calendarId);
+  ScriptApp.newTrigger('completeColouredEvents').forUserCalendar(calendarId).onEventUpdated().create();
+  console.log('Ready: give an event the Graphite colour to complete its task.');
 }
 
-function addCompleteLinks() {
+function completeColouredEvents() {
   const lock = LockService.getScriptLock();
   lock.waitLock(60000);
   try {
     const calendarId = findTodoistCalendarId();
-    const webAppUrl = getSetting('WEB_APP_URL');
-    const timeMin = new Date(Date.now() - DAYS_BACK * 24 * 60 * 60 * 1000).toISOString();
-    let pageToken;
-    let added = 0;
-    let unrecognised = 0;
-
-    do {
-      // singleEvents: false returns the recurring series itself, so its occurrences are not split off as exceptions.
-      const page = Calendar.Events.list(calendarId, { timeMin, singleEvents: false, maxResults: 250, pageToken });
-      for (const event of page.items) {
-        const description = event.description || '';
-        if (event.status === 'cancelled' || /^[✔✓]/.test(event.summary || '') || description.includes(webAppUrl)) {
-          continue;
-        }
-        const taskId = findTaskId(description);
-        if (!taskId) {
-          unrecognised++;
-          continue;
-        }
-        const link = `<a href="${webAppUrl}?task=${taskId}">✅ Complete</a>`;
-        // If-Match stops this from overwriting a change Todoist made since the list call.
-        Calendar.Events.patch({ description: `${link}\n\n${description}` }, calendarId, event.id, {}, { 'If-Match': event.etag });
-        added++;
-      }
-      pageToken = page.nextPageToken;
-    } while (pageToken);
-
-    console.log(`Links added: ${added}. Events without a recognised Todoist link: ${unrecognised}.`);
+    const { events, timeZone } = listEvents(calendarId);
+    events
+      .filter(event => event.colorId === DONE_COLOR && !isMarkedDone(event))
+      .forEach(event => completeEvent(calendarId, event, timeZone));
   } finally {
     lock.releaseLock();
   }
 }
 
-function doGet(e) {
-  const taskId = e.parameter.task;
+function completeEvent(calendarId, event, timeZone) {
+  const taskId = findTaskId(event.description || '');
+  if (!taskId) {
+    return;
+  }
   const task = JSON.parse(callTodoist('get', taskId, '').getContentText());
 
-  // Completing a recurring task moves it to its next date, so a reloaded browser tab must not complete it again.
-  const needsButton = Boolean(task.due && task.due.is_recurring);
-  if (!needsButton) {
-    completeTask(taskId);
+  // The colour is a one-time request. Unless it is gone first, the next run would complete a recurring task again.
+  // If-Match stops this from acting on an event that changed since it was read.
+  const updated = Calendar.Events.patch({ colorId: null }, calendarId, event.id, {}, { 'If-Match': event.etag });
+  if (updated.colorId === DONE_COLOR) {
+    throw new Error(`Could not reset the colour of "${event.summary}", so its task was not completed.`);
   }
 
-  const page = HtmlService.createTemplate(PAGE);
-  page.taskId = taskId;
-  page.title = task.content;
-  page.due = needsButton ? task.due.date.slice(0, 10) : '';
-  page.needsButton = needsButton;
-  return page.evaluate()
-    .setTitle('Complete task')
-    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+  if (!task.due || !task.due.is_recurring) {
+    callTodoist('post', taskId, '/close'); // Todoist adds the ✔ itself.
+    return;
+  }
+
+  const dueDay = toLocalDay(task.due.date, timeZone);
+  if (event.recurringEventId) {
+    completeOccurrence(calendarId, event, taskId, dueDay, timeZone);
+    return;
+  }
+
+  callTodoist('post', taskId, '/close');
+  if (event.recurrence) {
+    const occurrence = findOccurrence(calendarId, event.id, dueDay);
+    if (occurrence) {
+      markDone(calendarId, occurrence);
+    }
+  } else {
+    addDoneCopy(calendarId, event);
+  }
 }
 
-function completeTask(taskId) {
-  callTodoist('post', taskId, '/close');
+function completeOccurrence(calendarId, occurrence, taskId, dueDay, timeZone) {
+  const day = startDay(occurrence.originalStartTime);
+  const today = Utilities.formatDate(new Date(), timeZone, 'yyyy-MM-dd');
+  if (day > dueDay && day > today) {
+    console.log(`"${occurrence.summary}" on ${day} was skipped: the task is still due on ${dueDay}.`);
+    return;
+  }
+  if (day >= dueDay) {
+    callTodoist('post', taskId, '/close');
+  }
+  markDone(calendarId, occurrence);
+}
+
+function findOccurrence(calendarId, seriesId, day) {
+  const dayLength = 24 * 60 * 60 * 1000;
+  const time = new Date(day).getTime();
+  return Calendar.Events.instances(calendarId, seriesId, {
+    timeMin: new Date(time - dayLength).toISOString(),
+    timeMax: new Date(time + 2 * dayLength).toISOString(),
+  }).items.find(item => startDay(item.originalStartTime) === day && !isMarkedDone(item));
+}
+
+function markDone(calendarId, occurrence) {
+  Calendar.Events.patch({ summary: DONE_PREFIX + occurrence.summary }, calendarId, occurrence.id);
+}
+
+// Todoist moves these events to the next date, and renaming them would rename the task.
+function addDoneCopy(calendarId, event) {
+  Calendar.Events.insert({
+    summary: DONE_PREFIX + event.summary,
+    description: event.description,
+    start: event.start,
+    end: event.end,
+    reminders: { useDefault: false },
+  }, calendarId);
+}
+
+function removeOldCompleteLinks(calendarId) {
+  listEvents(calendarId).events
+    .filter(event => (event.description || '').search(OLD_COMPLETE_LINK) >= 0)
+    .forEach(event => Calendar.Events.patch({ description: event.description.replace(OLD_COMPLETE_LINK, '') }, calendarId, event.id));
+}
+
+function listEvents(calendarId) {
+  const timeMin = new Date(Date.now() - DAYS_BACK * 24 * 60 * 60 * 1000).toISOString();
+  const events = [];
+  let page;
+  do {
+    page = Calendar.Events.list(calendarId, { timeMin, singleEvents: false, maxResults: 250, pageToken: page && page.nextPageToken });
+    events.push(...page.items.filter(event => event.status !== 'cancelled'));
+  } while (page.nextPageToken);
+  return { events, timeZone: page.timeZone };
 }
 
 function callTodoist(method, taskId, action) {
-  if (!/^[A-Za-z0-9]+$/.test(taskId || '')) {
-    throw new Error('The link has no valid task ID.');
-  }
   return UrlFetchApp.fetch(TODOIST_API + taskId + action, {
     method,
     headers: { Authorization: `Bearer ${getSetting('TODOIST_TOKEN')}` },
@@ -87,6 +129,18 @@ function callTodoist(method, taskId, action) {
 function findTaskId(description) {
   const match = description.match(TASK_LINK);
   return match && (match[1] || match[2] || match[3]);
+}
+
+function toLocalDay(date, timeZone) {
+  return date.endsWith('Z') ? Utilities.formatDate(new Date(date), timeZone, 'yyyy-MM-dd') : date.slice(0, 10);
+}
+
+function startDay(start) {
+  return (start.dateTime || start.date).slice(0, 10);
+}
+
+function isMarkedDone(event) {
+  return /^[✔✓]/.test(event.summary || '');
 }
 
 function findTodoistCalendarId() {
@@ -104,26 +158,3 @@ function getSetting(name) {
   }
   return value.trim();
 }
-
-const PAGE = `
-<body style="font: 18px sans-serif; text-align: center; padding: 48px 16px">
-  <h2><?= title ?></h2>
-  <? if (needsButton) { ?>
-    <p>Recurring, currently due <?= due ?></p>
-    <button id="complete" data-task="<?= taskId ?>" style="font-size: 20px; padding: 12px 24px">Complete</button>
-    <p id="status"></p>
-    <script>
-      const button = document.getElementById('complete');
-      const status = document.getElementById('status');
-      button.onclick = () => {
-        button.disabled = true;
-        google.script.run
-          .withSuccessHandler(() => { button.remove(); status.textContent = '✅ Completed'; })
-          .withFailureHandler(error => { button.disabled = false; status.textContent = error.message; })
-          .completeTask(button.dataset.task);
-      };
-    </script>
-  <? } else { ?>
-    <p>✅ Completed</p>
-  <? } ?>
-</body>`;
