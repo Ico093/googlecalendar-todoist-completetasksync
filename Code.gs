@@ -2,7 +2,7 @@ const TODOIST_API = 'https://api.todoist.com/api/v1/';
 const TASK_LINK = /todoist\.com\/(?:[\w-]+\/)*task\/(?:[^\s"'<>?#\/]*-)?([A-Za-z0-9]+)|todoist\.com\/showTask\?id=([A-Za-z0-9]+)|todoist:\/\/task\?id=([A-Za-z0-9]+)/;
 const TODOIST_CALENDAR = 'Todoist';
 const DONE_CALENDAR = 'Todoist - Completed tasks';
-const DONE_PREFIX = '✔ ';
+const DONE_PREFIX = '✓ ';
 const DONE_COLOR = '8'; // Graphite
 const DAY = 24 * 60 * 60 * 1000;
 const EVENT_DAYS_BACK = 30;
@@ -14,7 +14,9 @@ function syncCompletions() {
   try {
     const { id: calendarId, timeZone } = findCalendar(TODOIST_CALENDAR);
     const context = { calendarId, timeZone, doneCalendarId: findCalendar(DONE_CALENDAR).id };
-    const events = listEvents(calendarId);
+    const allEvents = listEvents(calendarId);
+    moveCompletedTasks(context, allEvents.filter(isMarkedDone));
+    const events = allEvents.filter(event => !isMarkedDone(event));
     events
       .filter(event => event.colorId === DONE_COLOR)
       .forEach(event => completeColouredEvent(context, event));
@@ -22,6 +24,18 @@ function syncCompletions() {
   } finally {
     lock.releaseLock();
   }
+}
+
+// Todoist marks only non-recurring tasks with a ✔. Older ones stay, so installing this does not move past events.
+function moveCompletedTasks(context, doneEvents) {
+  const startedAt = new Date(getSetting('STARTED_AT'));
+  doneEvents
+    .filter(event => !event.recurrence && !event.recurringEventId && findTaskId(event) && new Date(event.updated) >= startedAt)
+    .forEach(event => {
+      Calendar.Events.move(context.calendarId, event.id, context.doneCalendarId);
+      const summary = event.summary.replace(/^[✔✓]\s*/, DONE_PREFIX);
+      Calendar.Events.patch({ summary }, context.doneCalendarId, event.id);
+    });
 }
 
 function completeColouredEvent(context, event) {
@@ -41,7 +55,7 @@ function completeColouredEvent(context, event) {
   if (task.due && task.due.is_recurring && event.recurringEventId) {
     completeOccurrence(context, event, taskId, toLocalDay(task.due.date, context.timeZone));
   } else {
-    callTodoist('post', `tasks/${taskId}/close`); // Todoist's log then leads to the ✔, if the task is recurring.
+    callTodoist('post', `tasks/${taskId}/close`); // Todoist's log then leads to the ✓, if the task is recurring.
   }
 }
 
@@ -56,7 +70,7 @@ function completeOccurrence(context, occurrence, taskId, dueDay) {
     callTodoist('post', `tasks/${taskId}/close`);
     const nextDay = toLocalDay(callTodoist('get', `tasks/${taskId}`).due.date, context.timeZone);
     if (nextDay <= day) {
-      return; // The task is due on this day again, so the occurrence stays and Todoist's log leads to the ✔.
+      return; // The task is due on this day again, so the occurrence stays and Todoist's log leads to the ✓.
     }
   }
   addDoneEvent(context, occurrence, occurrence);
@@ -70,7 +84,7 @@ function recordTodoistCompletions(context, events) {
   for (const entry of listCompletions()) {
     const { object_id: taskId, extra_data: details } = entry;
     if (!details.is_recurring) {
-      continue; // Todoist adds the ✔ itself.
+      continue; // Todoist adds the ✔ itself, and moveCompletedTasks moves the event.
     }
     const dueDay = details.completed_due_date_local.slice(0, 10);
     const taskEvents = events.filter(event => !event.recurringEventId && findTaskId(event) === taskId);
@@ -176,7 +190,7 @@ function listEvents(calendarId) {
   let page;
   do {
     page = Calendar.Events.list(calendarId, { timeMin, singleEvents: false, maxResults: 250, pageToken: page && page.nextPageToken });
-    events.push(...page.items.filter(event => event.status !== 'cancelled' && !/^[✔✓]/.test(event.summary || '')));
+    events.push(...page.items.filter(event => event.status !== 'cancelled'));
   } while (page.nextPageToken);
   return events;
 }
@@ -196,6 +210,10 @@ function findTaskId(event) {
 
 function toLocalDay(date, timeZone) {
   return date.endsWith('Z') ? Utilities.formatDate(new Date(date), timeZone, 'yyyy-MM-dd') : date.slice(0, 10);
+}
+
+function isMarkedDone(event) {
+  return /^[✔✓]/.test(event.summary || '');
 }
 
 function startDay(start) {
